@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+PRODUCT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+CONFIG_FILE="${PRODUCT_ROOT}/config.conf"
+
+IMAGE_NAME="ob-build-docker:latest"
+CONTAINER_NAME="obmc-docker"
+
+usage() {
+   cat <<'EOF'
+Usage: ob-build-docker <command>
+
+Commands:
+  build    Build the container image
+  start    Start an interactive build container
+  shell    Open another shell in the running container
+  help     Show this help
+EOF
+}
+
+fail() {
+   echo "Error: $*" >&2
+   exit 1
+}
+
+require_command() {
+   command -v "$1" >/dev/null 2>&1 || fail "$1 is not installed or is not in PATH."
+}
+
+require_no_arguments() {
+   if [[ "$#" -ne 0 ]]; then
+      usage >&2
+      exit 2
+   fi
+}
+
+trim_whitespace() {
+   TRIMMED_VALUE=$1
+   TRIMMED_VALUE=${TRIMMED_VALUE#"${TRIMMED_VALUE%%[![:space:]]*}"}
+   TRIMMED_VALUE=${TRIMMED_VALUE%"${TRIMMED_VALUE##*[![:space:]]}"}
+}
+
+load_paths() {
+   local key
+   local line
+   local line_number=0
+   local path_pattern='^([A-Z_]+)="([^"]+)"$'
+   local credentials_seen=false
+   local source_seen=false
+   local downloads_seen=false
+   local sstate_seen=false
+   local value
+
+   [[ -f "${CONFIG_FILE}" ]] || fail "path configuration does not exist: ${CONFIG_FILE}"
+
+   SOURCE_DIR=""
+   DOWNLOADS_DIR=""
+   SSTATE_DIR=""
+   MOUNT_GIT_CREDENTIALS=""
+
+   while IFS= read -r line || [[ -n "${line}" ]]; do
+      ((line_number += 1))
+      trim_whitespace "${line}"
+      line=${TRIMMED_VALUE}
+
+      if [[ -z "${line}" || "${line:0:1}" == "#" ]]; then
+         continue
+      fi
+      if [[ ! "${line}" =~ ${path_pattern} ]]; then
+         fail "invalid path configuration at line ${line_number}: expected KEY=\"value\"."
+      fi
+
+      key=${BASH_REMATCH[1]}
+      value=${BASH_REMATCH[2]}
+
+      case "${key}" in
+         SOURCE_DIR)
+            [[ "${source_seen}" == false ]] || fail "duplicate path configuration key: ${key}"
+            SOURCE_DIR=${value}
+            source_seen=true
+            ;;
+         DOWNLOADS_DIR)
+            [[ "${downloads_seen}" == false ]] || fail "duplicate path configuration key: ${key}"
+            DOWNLOADS_DIR=${value}
+            downloads_seen=true
+            ;;
+         SSTATE_DIR)
+            [[ "${sstate_seen}" == false ]] || fail "duplicate path configuration key: ${key}"
+            SSTATE_DIR=${value}
+            sstate_seen=true
+            ;;
+         MOUNT_GIT_CREDENTIALS)
+            [[ "${credentials_seen}" == false ]] || fail "duplicate path configuration key: ${key}"
+            [[ "${value}" == yes || "${value}" == no ]] || fail "${key} must be \"yes\" or \"no\"."
+            MOUNT_GIT_CREDENTIALS=${value}
+            credentials_seen=true
+            ;;
+         *)
+            fail "unknown path configuration key at line ${line_number}: ${key}"
+            ;;
+      esac
+   done <"${CONFIG_FILE}"
+
+   [[ "${source_seen}" == true ]] || fail "missing path configuration key: SOURCE_DIR"
+   [[ "${downloads_seen}" == true ]] || fail "missing path configuration key: DOWNLOADS_DIR"
+   [[ "${sstate_seen}" == true ]] || fail "missing path configuration key: SSTATE_DIR"
+   [[ "${credentials_seen}" == true ]] || fail "missing path configuration key: MOUNT_GIT_CREDENTIALS"
+
+   if [[ "${SOURCE_DIR}" == *:* || "${DOWNLOADS_DIR}" == *:* || "${SSTATE_DIR}" == *:* ]]; then
+      fail "configured paths must not contain a colon (:)."
+   fi
+
+   [[ "${SOURCE_DIR}" == /* ]] || SOURCE_DIR="${PRODUCT_ROOT}/${SOURCE_DIR}"
+   [[ "${DOWNLOADS_DIR}" == /* ]] || DOWNLOADS_DIR="${PRODUCT_ROOT}/${DOWNLOADS_DIR}"
+   [[ "${SSTATE_DIR}" == /* ]] || SSTATE_DIR="${PRODUCT_ROOT}/${SSTATE_DIR}"
+}
+
+require_local_docker() {
+   local endpoint=${DOCKER_HOST:-}
+
+   if [[ -z "${endpoint}" ]]; then
+      endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null) ||
+         fail "unable to determine the Docker daemon endpoint."
+   fi
+
+   [[ "${endpoint}" == unix://* ]] || fail "a local Docker daemon using a Unix socket is required."
+}
+
+inspect_env_value() {
+   local object_type=$1
+   local object_name=$2
+   local variable_name=$3
+
+   docker "${object_type}" inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${object_name}" |
+      sed -n "s/^${variable_name}=//p" |
+      head -n 1
+}
+
+build_image() {
+   local group_id
+   local user_id
+
+   require_command docker
+   require_command id
+
+   user_id=$(id -u)
+   group_id=$(id -g)
+   if [[ "${user_id}" == 0 || "${group_id}" == 0 ]]; then
+      fail "building as root or with group ID 0 is not supported."
+   fi
+
+   docker build \
+      --pull \
+      --build-arg "userid=${user_id}" \
+      --build-arg "groupid=${group_id}" \
+      --file "${PRODUCT_ROOT}/Containerfile" \
+      --tag "${IMAGE_NAME}" \
+      "${PRODUCT_ROOT}"
+}
+
+start_container() {
+   local container_home
+   local container_user
+   local cache_dir
+   local -a docker_args
+
+   require_command docker
+   require_command realpath
+   load_paths
+   require_local_docker
+
+   [[ -d "${SOURCE_DIR}" ]] || fail "source directory does not exist: ${SOURCE_DIR}"
+
+   if ! docker image inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
+      fail "image '${IMAGE_NAME}' does not exist. Run '${0} build' first."
+   fi
+
+   container_home=$(inspect_env_value image "${IMAGE_NAME}" HOME)
+   container_user=$(inspect_env_value image "${IMAGE_NAME}" USERNAME)
+   [[ "${container_home}" == /* ]] || fail "image '${IMAGE_NAME}' does not define an absolute HOME path."
+   [[ -n "${container_user}" ]] || fail "image '${IMAGE_NAME}' does not define USERNAME."
+
+   if ! mkdir -p -- "${DOWNLOADS_DIR}" "${SSTATE_DIR}"; then
+      fail "failed to create the host cache directories."
+   fi
+
+   SOURCE_DIR=$(realpath -- "${SOURCE_DIR}")
+   DOWNLOADS_DIR=$(realpath -- "${DOWNLOADS_DIR}")
+   SSTATE_DIR=$(realpath -- "${SSTATE_DIR}")
+
+   if [[ ! -r "${SOURCE_DIR}" || ! -w "${SOURCE_DIR}" || ! -x "${SOURCE_DIR}" ]]; then
+      fail "source directory is not readable and writable: ${SOURCE_DIR}"
+   fi
+
+   for cache_dir in "${DOWNLOADS_DIR}" "${SSTATE_DIR}"; do
+      if [[ ! -d "${cache_dir}" || ! -w "${cache_dir}" || ! -x "${cache_dir}" ]]; then
+         fail "host cache directory is not writable: ${cache_dir}"
+      fi
+   done
+
+   docker_args=(
+      --volume "${SOURCE_DIR}:${container_home}/obmc:rw"
+      --volume "/tmp:/tmp:rw"
+      --volume "${DOWNLOADS_DIR}:${container_home}/downloads:rw"
+      --volume "${SSTATE_DIR}:${container_home}/sstate-cache:rw"
+      --workdir "${container_home}/obmc"
+      --env TERM=xterm-256color
+      --env SHELL=/bin/bash
+      --rm
+      --init
+      --tty
+      --interactive
+      --name "${CONTAINER_NAME}"
+      --hostname "${CONTAINER_NAME}"
+   )
+
+   if [[ -f "${HOME}/.gitconfig" ]]; then
+      docker_args+=(--volume "$(realpath -- "${HOME}/.gitconfig"):${container_home}/.gitconfig:ro")
+   fi
+
+   if [[ "${MOUNT_GIT_CREDENTIALS}" == yes && -f "${HOME}/.git-credentials" ]]; then
+      docker_args+=(--volume "$(realpath -- "${HOME}/.git-credentials"):${container_home}/.git-credentials:ro")
+   fi
+
+   docker run "${docker_args[@]}" "${IMAGE_NAME}"
+}
+
+open_shell() {
+   local container_home
+   local container_user
+
+   require_command docker
+
+   if [[ $(docker inspect --format '{{.State.Running}}' "${CONTAINER_NAME}" 2>/dev/null || true) != true ]]; then
+      fail "container '${CONTAINER_NAME}' is not running. Start it with '${0} start' first."
+   fi
+
+   container_home=$(inspect_env_value container "${CONTAINER_NAME}" HOME)
+   container_user=$(inspect_env_value container "${CONTAINER_NAME}" USERNAME)
+   [[ "${container_home}" == /* ]] || fail "container '${CONTAINER_NAME}' does not define an absolute HOME path."
+   [[ -n "${container_user}" ]] || fail "USERNAME is not configured in container '${CONTAINER_NAME}'."
+
+   docker exec \
+      --user "${container_user}:${container_user}" \
+      --workdir "${container_home}/obmc" \
+      --interactive \
+      --tty \
+      "${CONTAINER_NAME}" /bin/bash -i
+}
+
+if [[ "$#" -eq 0 ]]; then
+   usage >&2
+   exit 2
+fi
+
+command_name=$1
+shift
+
+case "${command_name}" in
+   build)
+      require_no_arguments "$@"
+      build_image
+      ;;
+   start)
+      require_no_arguments "$@"
+      start_container
+      ;;
+   shell)
+      require_no_arguments "$@"
+      open_shell
+      ;;
+   help|-h|--help)
+      require_no_arguments "$@"
+      usage
+      ;;
+   *)
+      usage >&2
+      exit 2
+      ;;
+esac
