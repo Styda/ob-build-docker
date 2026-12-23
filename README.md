@@ -97,15 +97,15 @@ bitbake obmc-phosphor-image
 
 ## Open an Additional Shell
 
-While the main container is running, run the following command from another host terminal:
+While the build container is running, run the following command from another host terminal:
 
 ```bash
 ./ob-build-docker shell
 ```
 
 The additional shell starts in `$HOME/obmc`, but it does not inherit another shell's current directory, environment variables, or loaded build environment.   
-Exiting the additional shell does not stop the main container. When the main shell exits, the container stops and is automatically removed.   
-Because the container name is fixed, only one main container can run at a time.  
+Exiting the additional shell does not stop the build container. When the main shell exits, the container stops and is automatically removed.   
+Because the container name is fixed, only one build container can run at a time.  
 
 ## Default Mounts
 
